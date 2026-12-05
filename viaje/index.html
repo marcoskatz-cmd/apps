@@ -177,7 +177,7 @@ const AYUDA = `
   <div class="card"><strong>3. Instalarla antes de salir</strong><div class="muted">En el celular: menú del navegador → <b>Agregar a pantalla de inicio</b>. Así abre aunque no haya señal.</div></div>
   <div class="card"><strong>4. Cargar un gasto</strong><div class="muted">Botón <b>＋ Gasto</b>: monto, moneda en la que se pagó, quién pagó y entre quiénes se divide (en partes iguales). Si algo quedó mal, tocás el gasto y lo corregís o borrás.</div></div>
   <div class="card"><strong>5. Ver quién le debe a quién</strong><div class="muted">Pestaña <b>Saldos</b>: arriba, <b>Cómo saldar</b> con la menor cantidad de pagos posible; abajo, el resumen de cuánto pagó cada uno, cuánto le tocaba y su saldo. Tocá una persona del resumen y te muestra de qué gastos sale cada número. Cada moneda se arregla por separado: lo de yuanes en yuanes, lo de dólares en dólares.</div></div>
-  <div class="card"><strong>Convertir (opcional)</strong><div class="muted">Al final del viaje, si prefieren arreglar todo en una sola moneda: Saldos → <b>Convertir todo a una moneda</b>, poné el tipo de cambio y mirá el resultado antes de confirmar. Así quedan menos pagos. Se puede deshacer.</div></div>
+  <div class="card"><strong>Pasar una moneda a otra (opcional)</strong><div class="muted">Al final del viaje, si prefieren arreglar todo en una sola moneda: Saldos → <b>Pasar una moneda a otra</b>. Se pasa de a una moneda (por ejemplo, todo lo de yuanes a dólares: 1 USD = 6,53 CNY) y las demás quedan como están. Mirá el resultado antes de confirmar. Así quedan menos pagos. Se puede deshacer.</div></div>
   <div class="card"><strong>6. Saldar</strong><div class="muted">Cuando alguien paga lo que debe, tocá <b>Ya pagó</b> al lado de esa línea. Queda registrado y el saldo baja.</div></div>
   <div class="card"><strong>Sin señal</strong><div class="muted">Se puede cargar igual. Arriba aparece en ámbar "N sin subir"; se sube solo cuando vuelve la conexión.</div></div>`;
 
@@ -263,9 +263,9 @@ function tabSaldos(t) {
       </div>`).join('')).join('')}</div>`;
   // 2. Convertir (opcional)
   if (fx.length) h += `<div class="card"><strong>Conversiones aplicadas</strong>${fx.map(x => `
-      <div class="tx row"><span>${x.from} → ${x.to}: ${plata(100, x.from).replace(',00', '')} = ${plata(Math.round(x.rate * 100), x.to)}</span>
+      <div class="tx row"><span><b>${x.from} → ${x.to}</b><div class="muted">${textoTasa(x.from, x.to, x.rate, x.inv ?? x.rate < 1)}</div></span>
       <button class="btn chico sec" onclick="deshacerFx('${t}','${x.id}')">Deshacer</button></div>`).join('')}</div>`;
-  if (conSaldo.length > 1) h += `<button class="btn sec full" style="margin-bottom:10px" onclick="modalConvertir('${t}')">🔁 Convertir todo a una moneda (opcional)</button>`;
+  if (conSaldo.length > 1) h += `<button class="btn sec full" style="margin-bottom:10px" onclick="modalConvertir('${t}')">🔁 Pasar una moneda a otra (opcional)</button>`;
   // 3. Resumen por persona
   const curs = Object.keys(res).sort();
   if (curs.length) h += `<div class="card"><strong>Resumen por persona</strong>
@@ -328,61 +328,80 @@ function abrirDesdeDetalle(t, id) { cerrarModal(); modalGasto(t, id); }
 
 // ── Conversión opcional ──────────────────────────────────────
 let conv = null;
+// Tipo de cambio inicial si nunca se cargó uno (multiplicador origen→destino).
+const CAMBIOS_INICIALES = { 'CNY>USD': 1 / 6.53 };
+function claveTasa(from, to) { return from + '>' + to; }
+function numTxt(n) { return String(Number(n.toPrecision(6))).replace('.', ','); }
+// Texto del tipo de cambio: "1 USD = 6,53 CNY" (inv) o "1 USD = 1.450 ARS".
+function textoTasa(from, to, rate, inv) {
+  return inv ? `1 ${to} = ${numTxt(1 / rate)} ${from}` : `1 ${from} = ${numTxt(rate)} ${to}`;
+}
 function modalConvertir(t) {
   const v = DB[t], b = L.balances(vivos(v));
   const curs = Object.keys(b).filter(c => Object.values(b[c]).some(x => x));
-  const destino = v.trip.convDestino && curs.includes(v.trip.convDestino) ? v.trip.convDestino : (curs.includes('ARS') ? 'ARS' : curs[0]);
-  conv = { t, curs, to: destino, rates: { ...(v.trip.cambios || {}) } };
-  abrirModal(`<h2>Convertir todo a una moneda</h2>
-    <div class="muted">Opcional. Los saldos de las otras monedas pasan a la elegida con el tipo de cambio que pongas, y todo se arregla en esa moneda. Se puede deshacer.</div>
-    <label>Pasar todo a</label><div class="chips" id="cdest">${curs.map(c => `<button class="chip teal ${c === destino ? 'on' : ''}" onclick="convDestino('${c}', this)">${c}</button>`).join('')}</div>
-    <label>Tipo de cambio</label><div id="ctasas"></div>
+  const from = curs.includes('CNY') ? 'CNY' : curs[0];
+  conv = { t, curs, from, to: null, rates: { ...CAMBIOS_INICIALES, ...(v.trip.cambios || {}) }, inv: { ...(v.trip.cambiosInv || {}) } };
+  conv.to = destinoPorDefecto();
+  abrirModal(`<h2>Convertir una moneda</h2>
+    <div class="muted">Opcional. Los saldos de <b>una</b> moneda pasan a otra con el tipo de cambio que pongas, y esa parte se arregla en la moneda nueva. Las demás monedas no se tocan. Se puede deshacer.</div>
+    <label>Pasar lo que está en</label><div class="chips" id="corig"></div>
+    <label>a</label><div class="chips" id="cdest"></div>
+    <label>Tipo de cambio</label><div id="ctasa"></div>
     <label>Resultado</label><div id="cprev" class="card"></div>
     <div class="acciones"><button class="btn sec" onclick="cerrarModal()">Cancelar</button><button class="btn" id="cok" onclick="confirmarConversion()">Convertir</button></div>`);
-  dibujarTasas();
+  dibujarConv();
 }
-function convDestino(c, el) {
-  conv.to = c; document.querySelectorAll('#cdest .chip').forEach(x => x.classList.toggle('on', x === el)); dibujarTasas();
+function destinoPorDefecto() {
+  const v = DB[conv.t], otras = conv.curs.filter(c => c !== conv.from);
+  const prefer = [v.trip.convDestino, 'USD', 'ARS'].find(c => c && otras.includes(c));
+  return prefer || otras[0];
 }
-function claveTasa(from, to) { return from + '>' + to; }
-function dibujarTasas() {
-  $('#ctasas').innerHTML = conv.curs.filter(c => c !== conv.to).map(c => {
-    const k = claveTasa(c, conv.to), val = conv.rates[k] ? String(conv.rates[k]).replace('.', ',') : '';
-    return `<div class="tasa">${plata(100, c).replace(',00', '')} =<input inputmode="decimal" data-k="${k}" value="${val}" placeholder="0" oninput="conv.rates[this.dataset.k]=L.parseNum(this.value);previewConv()"> ${conv.to}</div>`;
-  }).join('');
+function convOrigen(c) { conv.from = c; if (conv.to === c) conv.to = destinoPorDefecto(); dibujarConv(); }
+function convDestino(c) { conv.to = c; dibujarConv(); }
+function convInvertir() { const k = claveTasa(conv.from, conv.to); conv.inv[k] = !esInv(); dibujarConv(); }
+// Por defecto se escribe "1 <destino> = n <origen>" (1 USD = 6,53 CNY); el botón ⇄ lo da vuelta.
+function esInv() { const k = claveTasa(conv.from, conv.to); return conv.inv[k] !== undefined ? conv.inv[k] : true; }
+function dibujarConv() {
+  $('#corig').innerHTML = conv.curs.map(c => `<button class="chip ${c === conv.from ? 'on' : ''}" onclick="convOrigen('${c}')">${c}</button>`).join('');
+  $('#cdest').innerHTML = conv.curs.filter(c => c !== conv.from).map(c => `<button class="chip teal ${c === conv.to ? 'on' : ''}" onclick="convDestino('${c}')">${c}</button>`).join('');
+  const k = claveTasa(conv.from, conv.to), r = conv.rates[k], inv = esInv();
+  const [izq, der] = inv ? [conv.to, conv.from] : [conv.from, conv.to];
+  const val = r > 0 ? numTxt(inv ? 1 / r : r) : '';
+  $('#ctasa').innerHTML = `<div class="tasa">1 ${izq} =<input inputmode="decimal" id="ctasain" value="${val}" placeholder="0" oninput="convTasa(this.value)"> ${der}
+    <button class="btn chico sec" title="Dar vuelta" onclick="convInvertir()">⇄</button></div>`;
   previewConv();
 }
-function fxPropuestas() {
-  const v = DB[conv.t], ex = vivos(v), b = L.balances(ex), out = [];
-  let n = Date.now();
-  for (const c of conv.curs) {
-    if (c === conv.to) continue;
-    const rate = conv.rates[claveTasa(c, conv.to)];
-    if (!(rate > 0)) return null;
-    const amounts = {};
-    for (const [p, x] of Object.entries(b[c] || {})) if (x) amounts[p] = x;
-    out.push({ id: nuevoId(), type: 'fx', from: c, to: conv.to, rate, amounts, conv: L.convertBalances(amounts, rate),
-      currency: conv.to, amount: 0, createdAt: n++, by: v.me });
-  }
-  return out;
+function convTasa(txt) {
+  const n = L.parseNum(txt), k = claveTasa(conv.from, conv.to);
+  conv.rates[k] = n > 0 ? (esInv() ? 1 / n : n) : NaN;
+  previewConv();
+}
+function fxPropuesta() {
+  const v = DB[conv.t], b = L.balances(vivos(v)), k = claveTasa(conv.from, conv.to), rate = conv.rates[k];
+  if (!(rate > 0)) return null;
+  const amounts = {};
+  for (const [p, x] of Object.entries(b[conv.from] || {})) if (x) amounts[p] = x;
+  return { id: nuevoId(), type: 'fx', from: conv.from, to: conv.to, rate, inv: esInv(), amounts, conv: L.convertBalances(amounts, rate),
+    currency: conv.to, amount: 0, createdAt: Date.now(), by: v.me };
 }
 function previewConv() {
-  const fx = fxPropuestas();
-  if (!fx) { $('#cprev').innerHTML = '<div class="muted">Completá el tipo de cambio de cada moneda.</div>'; $('#cok').style.display = 'none'; return; }
+  const fx = fxPropuesta();
+  if (!fx) { $('#cprev').innerHTML = '<div class="muted">Poné el tipo de cambio.</div>'; $('#cok').style.display = 'none'; return; }
   $('#cok').style.display = '';
-  const s = L.settleAll([...vivos(DB[conv.t]), ...fx]);
+  const s = L.settleAll([...vivos(DB[conv.t]), fx]);
   const txs = Object.entries(s).flatMap(([c, l]) => l.map(x => ({ ...x, c })));
-  $('#cprev').innerHTML = txs.length ? `<div class="muted">${txs.length} ${txs.length === 1 ? 'transferencia' : 'transferencias'}:</div>` + txs.map(x =>
+  $('#cprev').innerHTML = (txs.length ? `<div class="muted">Quedarían ${txs.length} ${txs.length === 1 ? 'transferencia' : 'transferencias'}:</div>` + txs.map(x =>
     `<div class="row" style="margin-top:6px"><span><b>${esc(x.from)}</b> → <b>${esc(x.to)}</b></span><span class="monto">${plata(x.amount, x.c)} <span class="moneda">${x.c}</span></span></div>`).join('')
-    : '<div class="muted">Queda todo saldado.</div>';
+    : '<div class="muted">Queda todo saldado.</div>');
 }
 function confirmarConversion() {
-  const fx = fxPropuestas(); if (!fx) return;
-  const t = conv.t, v = DB[t];
-  fx.forEach(g => { g.updatedAt = Date.now(); v.expenses.push(g); v.dirty = [...new Set([...(v.dirty || []), g.id])]; });
-  v.trip = { ...v.trip, cambios: { ...(v.trip.cambios || {}), ...conv.rates }, convDestino: conv.to, updatedAt: Date.now() };
+  const g = fxPropuesta(); if (!g) return;
+  const t = conv.t, v = DB[t], k = claveTasa(g.from, g.to);
+  g.updatedAt = Date.now(); v.expenses.push(g); v.dirty = [...new Set([...(v.dirty || []), g.id])];
+  v.trip = { ...v.trip, cambios: { ...(v.trip.cambios || {}), [k]: g.rate }, cambiosInv: { ...(v.trip.cambiosInv || {}), [k]: g.inv },
+    convDestino: g.to, updatedAt: Date.now() };
   v.tripDirty = true;
-  guardar(); cerrarModal(); render(); sync(t); toast('Convertido a ' + conv.to);
+  guardar(); cerrarModal(); render(); sync(t); toast(`${g.from} pasado a ${g.to}`);
 }
 function deshacerFx(t, id) {
   const g = DB[t].expenses.find(x => x.id === id);
